@@ -62,9 +62,9 @@ class TaskSlot:
     memory_mib: int
 
 
-# Allocatable = nominal minus ~1 GiB host reserve (ECS agent + OS), matching the
-# ~7.6 GiB the ECS agent registers on a live 8 GiB t4g.large. Task ceilings come
-# from AWS's ENI trunking table (the t-family is absent from it).
+# Allocatable = nominal minus ~1 GiB host reserve (ECS agent + OS). Live 8 GiB
+# nodes register ~7.6 GiB (r8g.medium: 7762 MiB), so 7168 leaves ~0.5 GiB of
+# slack. Task ceilings come from AWS's ENI trunking table (the t-family is absent).
 INSTANCE_GEOMETRY = {
     "t4g.large": NodeGeometry(allocatable_cpu=2048, allocatable_memory_mib=7168, max_tasks_without_trunking=2, max_tasks_with_trunking=None),
     "r8g.medium": NodeGeometry(allocatable_cpu=1024, allocatable_memory_mib=7168, max_tasks_without_trunking=1, max_tasks_with_trunking=4),
