@@ -130,10 +130,10 @@ if DATABASE_HOST:
     # Pool sizing: This process runs both the web server and the job worker (background threads
     # for deployments, provisioning, etc.). Default pool is fixed at min_size=4 which is too
     # tight — job worker threads hold connections during long operations (5+ min deployments),
-    # leaving few for web requests. Aurora Serverless v2 handles up to 1000 connections, so
-    # a generous max_size eliminates pool exhaustion as a failure mode entirely.
+    # leaving few for web requests. Prod's db.t4g.micro allows ~80 connections and has peaked
+    # at 17, so max_size=50 leaves headroom for migrations and ad-hoc shells.
     DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=0)}
-    DATABASES["default"]["OPTIONS"] = {"pool": {"min_size": 4, "max_size": 200}}
+    DATABASES["default"]["OPTIONS"] = {"pool": {"min_size": 4, "max_size": 50}}
 elif os.environ.get("DATABASE_URL"):
     # Alternative: direct DATABASE_URL (e.g., for local PostgreSQL testing)
     DATABASES = {"default": dj_database_url.parse(os.environ["DATABASE_URL"], conn_max_age=0)}

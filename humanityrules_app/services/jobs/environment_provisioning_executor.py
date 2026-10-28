@@ -117,6 +117,7 @@ def run_provisioning(environment_id: str) -> bool:
                 synth_only=False,
                 shared_alb_hosted_zone=shared_alb_hosted_zone,
                 eni_trunking_enabled=environment.eni_trunking_enabled,
+                existing_network=None,
             )
 
             if success:

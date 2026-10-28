@@ -1,4 +1,9 @@
-"""Database Stack for Humanity Rules - Aurora Serverless v2 PostgreSQL."""
+"""Database Stack for Humanity Rules - single-instance RDS PostgreSQL.
+
+One small instance is plenty for the control plane's load (tens of connections, idle most of
+the time). Its security group starts with no ingress: AppStack opens 5432 to the control
+plane's task security group only, because agents run arbitrary code inside this same VPC.
+"""
 
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_ec2 as ec2
@@ -7,64 +12,42 @@ from constructs import Construct
 
 
 class DatabaseStack(Stack):
-    """Aurora Serverless v2 PostgreSQL database for Humanity Rules."""
+    """RDS PostgreSQL database for Humanity Rules."""
 
     def __init__(self, scope: Construct, construct_id: str, vpc: ec2.IVpc, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # Security group for Aurora - allows PostgreSQL access from VPC
         self.security_group = ec2.SecurityGroup(
             self,
-            "AuroraSecurityGroup",
+            "PostgresSecurityGroup",
             vpc=vpc,
-            security_group_name="humr-prod-aurora-sg",
-            description="Security group for Aurora - allows PostgreSQL from VPC",
-            allow_all_outbound=True,
-        )
-        self.security_group.add_ingress_rule(
-            peer=ec2.Peer.ipv4("10.0.0.0/16"),
-            connection=ec2.Port.tcp(5432),
-            description="Allow PostgreSQL from VPC",
+            security_group_name="humr-prod-postgres-sg",
+            description="PostgreSQL - ingress granted to the control plane tasks only",
+            allow_all_outbound=False,
         )
 
-        # Subnet group for Aurora (private subnets)
-        subnet_group = rds.SubnetGroup(
+        # The generated secret contains: host, port, dbname, username, password
+        self.instance = rds.DatabaseInstance(
             self,
-            "AuroraSubnetGroup",
-            description="Subnet group for Aurora",
+            "PostgresInstance",
+            engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.of("16.15", "16")),
+            instance_identifier="humr-prod-postgres",
+            instance_type=ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE4_GRAVITON, ec2.InstanceSize.MICRO),
+            database_name="humr",
+            credentials=rds.Credentials.from_generated_secret("dbadmin", secret_name="humr/prod/postgres/credentials"),
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-            removal_policy=RemovalPolicy.DESTROY,
-        )
-
-        # Aurora Serverless v2 PostgreSQL cluster
-        # The generated secret contains: host, port, dbname, username, password
-        self.cluster = rds.DatabaseCluster(
-            self,
-            "AuroraCluster",
-            engine=rds.DatabaseClusterEngine.aurora_postgres(version=rds.AuroraPostgresEngineVersion.VER_16_4),
-            cluster_identifier="humr-prod-aurora",
-            default_database_name="humr",
-            credentials=rds.Credentials.from_generated_secret("dbadmin", secret_name="humr/prod/aurora/credentials"),
-            vpc=vpc,
-            subnet_group=subnet_group,
             security_groups=[self.security_group],
-            serverless_v2_min_capacity=0.5,
-            serverless_v2_max_capacity=4,    # Scale up under load
-            writer=rds.ClusterInstance.serverless_v2("writer"),
-            readers=[],
+            allocated_storage=20,
+            storage_type=rds.StorageType.GP3,
             storage_encrypted=True,
-            backup=rds.BackupProps(retention=Duration.days(7)),
-            deletion_protection=False,  # Set to True for production
-            removal_policy=RemovalPolicy.DESTROY,  # Change to RETAIN for production
-            enable_data_api=False,  # Enable RDS Data API for HTTP-based queries
+            multi_az=False,
+            publicly_accessible=False,
+            backup_retention=Duration.days(7),
+            removal_policy=RemovalPolicy.SNAPSHOT,
         )
 
-        # Expose the Aurora-generated secret directly
-        # The app will construct DATABASE_URL from the individual fields
-        self.database_secret = self.cluster.secret
+        self.database_secret = self.instance.secret
 
-        CfnOutput(self, "ClusterEndpoint", value=self.cluster.cluster_endpoint.hostname, export_name="humr-prod-aurora-endpoint")
-        CfnOutput(self, "ClusterPort", value=str(self.cluster.cluster_endpoint.port), export_name="humr-prod-aurora-port")
-        CfnOutput(self, "DatabaseName", value="humr", export_name="humr-prod-aurora-database")
-        CfnOutput(self, "SecretArn", value=self.cluster.secret.secret_arn if self.cluster.secret else "", export_name="humr-prod-aurora-secret-arn")
+        CfnOutput(self, "Endpoint", value=self.instance.db_instance_endpoint_address)
+        CfnOutput(self, "SecretArn", value=self.instance.secret.secret_arn)

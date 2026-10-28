@@ -44,3 +44,11 @@ class VpcStack(Stack):
         CfnOutput(self, "VpcId", value=self.vpc.vpc_id, export_name="humr-prod-vpc-id")
         CfnOutput(self, "VpcCidr", value=self.vpc.vpc_cidr_block, export_name="humr-prod-vpc-cidr")
         CfnOutput(self, "DefaultSecurityGroupId", value=self.default_security_group.security_group_id, export_name="humr-prod-default-sg-id")
+
+        # The shared sandbox adopts this VPC; humr_bootstrap_sandbox reads these (unexported) outputs
+        for tier, subnets in (("Public", self.vpc.public_subnets), ("Private", self.vpc.private_subnets)):
+            for index, subnet in enumerate(subnets, start=1):
+                CfnOutput(self, f"{tier}Subnet{index}Id", value=subnet.subnet_id)
+                CfnOutput(self, f"{tier}Subnet{index}RouteTableId", value=subnet.route_table.route_table_id)
+        for index, availability_zone in enumerate(self.vpc.availability_zones, start=1):
+            CfnOutput(self, f"AvailabilityZone{index}", value=availability_zone)

@@ -63,19 +63,18 @@ class TaskSlot:
 
 
 # Allocatable = nominal minus ~1 GiB host reserve (ECS agent + OS), matching the
-# ~7.6 GiB the ECS agent registers on a live 8 GiB t4g.large. The r8g figure is
-# extrapolated the same way — verify against describe-container-instances on a
-# real node before first dense rollout.
+# ~7.6 GiB the ECS agent registers on a live 8 GiB t4g.large. Task ceilings come
+# from AWS's ENI trunking table (the t-family is absent from it).
 INSTANCE_GEOMETRY = {
     "t4g.large": NodeGeometry(allocatable_cpu=2048, allocatable_memory_mib=7168, max_tasks_without_trunking=2, max_tasks_with_trunking=None),
-    "m8g.large": NodeGeometry(allocatable_cpu=2048, allocatable_memory_mib=7168, max_tasks_without_trunking=2, max_tasks_with_trunking=10),
+    "r8g.medium": NodeGeometry(allocatable_cpu=1024, allocatable_memory_mib=7168, max_tasks_without_trunking=1, max_tasks_with_trunking=4),
     "r8g.large": NodeGeometry(allocatable_cpu=2048, allocatable_memory_mib=15360, max_tasks_without_trunking=2, max_tasks_with_trunking=10),
 }
 
 STANDARD_PROFILE = NodeProfile(instance_type="t4g.large", tasks_per_node=2, requires_eni_trunking=False)
-# Which dense profile is live is a static choice for now; m8g.large @ 4 is the
-# one-line fallback if 8 HAs on 2 vCPU contend in practice.
-DENSE_PROFILE = NodeProfile(instance_type="r8g.large", tasks_per_node=8, requires_eni_trunking=True)
+# The sandbox's profile: 4 mostly-idle HAs share one non-burstable vCPU, at the
+# r8g.medium's trunked ENI ceiling. r8g.large @ 8 is the step up when it fills.
+DENSE_PROFILE = NodeProfile(instance_type="r8g.medium", tasks_per_node=4, requires_eni_trunking=True)
 
 
 def profile_for(eni_trunking_enabled: bool) -> NodeProfile:

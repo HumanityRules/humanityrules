@@ -43,7 +43,7 @@ class ResolveSlotFillersTests(SimpleTestCase):
         self.assertEqual(hermes["memory_reservation_mib"] + proxy["memory_limit_mib"], 3584)
         self.assertEqual(hermes["memory_limit_mib"], 4096)
 
-    def test_dense_resolution_packs_eight_tasks_per_r8g_large(self) -> None:
+    def test_dense_resolution_packs_four_tasks_per_r8g_medium(self) -> None:
         resolved = node_packing.resolve_slot_fillers(containers=_hermes_template_containers(), eni_trunking_enabled=True)
         hermes = next(c for c in resolved if c["name"] == "hermes")
         proxy = next(c for c in resolved if c["name"] == "policy-proxy")

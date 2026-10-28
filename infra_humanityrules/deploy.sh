@@ -76,8 +76,8 @@ cdk deploy humr-prod-lambda --require-approval never
 
 echo ""
 echo "4/7: Deploying Cluster and Database Stacks..."
-echo "     Aurora Serverless v2 may take 10-15 minutes."
-cdk deploy humr-prod-cluster humr-prod-database --require-approval never
+echo "     RDS may take 10-15 minutes."
+cdk deploy humr-prod-cluster humr-prod-postgres --require-approval never
 
 echo ""
 echo "5/7: Deploying App Stack (ECR + ECS)..."

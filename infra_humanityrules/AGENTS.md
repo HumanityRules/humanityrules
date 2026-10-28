@@ -30,11 +30,11 @@ The `.env` file has `HUMR_AWS_*` prefixed variables (not `AWS_*`) to avoid confl
 Eight CDK stacks deployed in dependency order:
 
 1. **cert_stack** — ACM wildcard certificate for `humanityrules.io` and `*.humanityrules.io` (must be us-east-1 for CloudFront)
-2. **vpc_stack** — VPC with public/private subnets across 2 AZs, single NAT gateway
+2. **vpc_stack** — VPC with public/private subnets across 2 AZs, single NAT gateway. The shared sandbox (agents) runs in this VPC too.
 3. **storage_stack** — S3 buckets (public for CF templates, private for internal assets), ECR repository
 4. **lambda_stack** — Install callback Lambda (handles customer AWS account connection)
-5. **cluster_stack** — ECS Fargate cluster, ALB with HTTPS listener, task execution role
-6. **database_stack** — Aurora Serverless v2 PostgreSQL
+5. **cluster_stack** — ECS Fargate cluster, ALB (HTTPS listener + HTTP→HTTPS redirect), task execution role. The shared sandbox adopts this ALB: its agents add host-header rules and the `*.humr.io` certificate to the HTTPS listener.
+6. **database_stack** (`humr-prod-postgres`) — single-instance RDS PostgreSQL (db.t4g.micro), reachable only from the control plane's task security group
 7. **app_stack** — ECS service with migration init container, task definition, secrets
 8. **cdn_stack** — CloudFront distribution, Route53 A records
 

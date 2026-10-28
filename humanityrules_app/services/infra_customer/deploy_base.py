@@ -36,6 +36,31 @@ def ec2_capacity_provider_name(env_slug: str) -> str:
     return f"humr-{env_slug}-ec2-capacity"
 
 
+@dataclass(frozen=True)
+class ExistingNetwork:
+    """A VPC and internet-facing HTTPS ALB an environment adopts instead of creating its own.
+
+    The shared sandbox runs inside the control plane's VPC, behind the control plane's ALB.
+    Its base stacks still publish every `humr-{env}-*` export, pointing at these resources,
+    so app, EFS and builder stacks consume them exactly as they would an owned VPC and ALB.
+    Each list holds one entry per AZ, in AZ order.
+    """
+
+    vpc_id: str
+    vpc_cidr: str
+    availability_zones: list[str]
+    public_subnet_ids: list[str]
+    public_route_table_ids: list[str]
+    private_subnet_ids: list[str]
+    private_route_table_ids: list[str]
+    alb_arn: str
+    alb_dns_name: str
+    alb_canonical_hosted_zone_id: str
+    alb_security_group_id: str
+    alb_http_listener_arn: str
+    alb_https_listener_arn: str
+
+
 # =============================================================================
 # ENVIRONMENT INFRASTRUCTURE IMPORT
 # =============================================================================
@@ -168,6 +193,9 @@ def import_environment_infrastructure(scope: Construct, env_slug: str, shared_al
 class VpcStack(Stack):
     """
     HumanityRules VPC Stack - Public subnets for NAT Gateway, private subnets for Fargate tasks.
+
+    With an ExistingNetwork it creates no VPC: it re-publishes the adopted VPC's IDs under
+    this environment's export names, plus the environment's own default security group.
     """
 
     def __init__(
@@ -176,24 +204,36 @@ class VpcStack(Stack):
         construct_id: str,
         env_slug: str,
         vpc_cidr: str,
+        existing_network: ExistingNetwork | None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # Create VPC with public and private subnets
-        # We specify explicit AZs to avoid CDK using dummy values during cross-account synthesis
-        self.vpc = ec2.Vpc(
-            self,
-            "Vpc",
-            vpc_name=f"humr-{env_slug}-vpc",
-            ip_addresses=ec2.IpAddresses.cidr(vpc_cidr),
-            max_azs=2,
-            nat_gateways=1,
-            subnet_configuration=[
-                ec2.SubnetConfiguration(name="Public", subnet_type=ec2.SubnetType.PUBLIC, cidr_mask=24),
-                ec2.SubnetConfiguration(name="Private", subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS, cidr_mask=24),
-            ],
-        )
+        if existing_network:
+            self.vpc = ec2.Vpc.from_vpc_attributes(
+                self, "Vpc",
+                vpc_id=existing_network.vpc_id,
+                vpc_cidr_block=existing_network.vpc_cidr,
+                availability_zones=existing_network.availability_zones,
+                public_subnet_ids=existing_network.public_subnet_ids,
+                public_subnet_route_table_ids=existing_network.public_route_table_ids,
+                private_subnet_ids=existing_network.private_subnet_ids,
+                private_subnet_route_table_ids=existing_network.private_route_table_ids,
+            )
+        else:
+            # We specify explicit AZs to avoid CDK using dummy values during cross-account synthesis
+            self.vpc = ec2.Vpc(
+                self,
+                "Vpc",
+                vpc_name=f"humr-{env_slug}-vpc",
+                ip_addresses=ec2.IpAddresses.cidr(vpc_cidr),
+                max_azs=2,
+                nat_gateways=1,
+                subnet_configuration=[
+                    ec2.SubnetConfiguration(name="Public", subnet_type=ec2.SubnetType.PUBLIC, cidr_mask=24),
+                    ec2.SubnetConfiguration(name="Private", subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS, cidr_mask=24),
+                ],
+            )
 
         self.default_security_group = ec2.SecurityGroup(
             self, "DefaultSecurityGroup",
@@ -209,13 +249,13 @@ class VpcStack(Stack):
         # Export names include env_slug for environment isolation
         prefix = f"humr-{env_slug}"
         CfnOutput(self, "VpcId", value=self.vpc.vpc_id, export_name=f"{prefix}-vpc-id")
-        CfnOutput(self, "VpcCidr", value=self.vpc.vpc_cidr_block, export_name=f"{prefix}-vpc-cidr")
+        CfnOutput(self, "VpcCidr", value=vpc_cidr, export_name=f"{prefix}-vpc-cidr")
         CfnOutput(self, "PublicSubnet1Id", value=self.vpc.public_subnets[0].subnet_id, export_name=f"{prefix}-public-subnet-1")
         CfnOutput(self, "PublicSubnet2Id", value=self.vpc.public_subnets[1].subnet_id, export_name=f"{prefix}-public-subnet-2")
         CfnOutput(self, "PrivateSubnet1Id", value=self.vpc.private_subnets[0].subnet_id, export_name=f"{prefix}-private-subnet-1")
         CfnOutput(self, "PrivateSubnet2Id", value=self.vpc.private_subnets[1].subnet_id, export_name=f"{prefix}-private-subnet-2")
         CfnOutput(self, "DefaultSecurityGroupId", value=self.default_security_group.security_group_id, export_name=f"{prefix}-default-sg-id")
-        # Route tables: with nat_gateways=1, all public subnets share one RT, all private subnets share one RT
+        # Route tables: importers reuse the first subnet's table for both subnets of a tier
         CfnOutput(self, "PublicRouteTableId", value=self.vpc.public_subnets[0].route_table.route_table_id, export_name=f"{prefix}-public-rt")
         CfnOutput(self, "PrivateRouteTableId", value=self.vpc.private_subnets[0].route_table.route_table_id, export_name=f"{prefix}-private-rt")
         # Availability zones (needed for cross-stack VPC references)
@@ -238,6 +278,7 @@ class EcsClusterStack(Stack):
         shared_hosted_zone_name: str | None,
         shared_hosted_zone_id: str | None,
         existing_certificate_arn: str | None,
+        existing_network: ExistingNetwork | None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -251,7 +292,7 @@ class EcsClusterStack(Stack):
             self, "EcsCluster",
             cluster_name=ecs_cluster_name,
             vpc=vpc,
-            container_insights_v2=ecs.ContainerInsights.ENHANCED,
+            container_insights_v2=ecs.ContainerInsights.DISABLED,
         )
 
         self.container_instance_role = iam.Role(
@@ -305,7 +346,8 @@ class EcsClusterStack(Stack):
                 ec2.BlockDevice(
                     device_name="/dev/xvda",
                     volume=ec2.BlockDeviceVolume.ebs(
-                        volume_size=200,
+                        # Holds images plus every HA's live persistent root (one has reached 17 GiB)
+                        volume_size=100,
                         volume_type=ec2.EbsDeviceVolumeType.GP3,
                         delete_on_termination=True,
                     ),
@@ -357,67 +399,17 @@ class EcsClusterStack(Stack):
         # singleton, so its log group and IAM role are shared across environments and created
         # idempotently via boto3 on deploy. See bedrock_logging_utils.
 
-        # Shared ALB Security Group - always created
-        self.alb_security_group = ec2.SecurityGroup(
-            self, "SharedAlbSecurityGroup",
-            vpc=vpc,
-            security_group_name=f"{prefix}-shared-alb-sg",
-            description="Security group for shared ALB - allows HTTP (and HTTPS if hosted zone configured)",
-            allow_all_outbound=True,
-        )
-        self.alb_security_group.add_ingress_rule(
-            peer=ec2.Peer.any_ipv4(),
-            connection=ec2.Port.tcp(80),
-            description="Allow HTTP from anywhere",
-        )
-
-        # Shared ALB - always created
-        self.shared_alb = elbv2.ApplicationLoadBalancer(
-            self, "SharedAlb",
-            load_balancer_name=f"humr-{env_slug}-shared"[:32],
-            vpc=vpc,
-            internet_facing=True,
-            security_group=self.alb_security_group,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
-        )
-
-        # When HTTPS is configured, :80 carries no per-host rules. Its default
-        # redirects every host to HTTPS, so each agent needs only one HTTPS
-        # rule instead of a matched :80/:443 pair (halving ALB rule usage).
-        # HTTP-only mode keeps the 404 default and routes per host on :80.
         https_enabled = bool(shared_hosted_zone_name and shared_hosted_zone_id)
-        if https_enabled:
-            http_default_action = elbv2.ListenerAction.redirect(
-                protocol="HTTPS",
-                port="443",
-                permanent=True,
-            )
+        if existing_network:
+            if not https_enabled:
+                raise ValueError("Adopting an existing ALB requires a shared hosted zone: only its HTTPS listener can serve agents")
+            self._adopt_shared_alb(existing_network=existing_network)
         else:
-            http_default_action = elbv2.ListenerAction.fixed_response(
-                status_code=404,
-                content_type="text/plain",
-                message_body="No app configured for this host",
-            )
-
-        # HTTP Listener - always created
-        self.http_listener = self.shared_alb.add_listener(
-            "HttpListener",
-            port=80,
-            protocol=elbv2.ApplicationProtocol.HTTP,
-            default_action=http_default_action,
-        )
+            self._create_shared_alb(env_slug=env_slug, https_enabled=https_enabled)
 
         # HTTPS setup - only if hosted zone is provided
-        self.https_listener = None
         self.wildcard_certificate = None
-        if shared_hosted_zone_name and shared_hosted_zone_id:
-            # Allow HTTPS traffic
-            self.alb_security_group.add_ingress_rule(
-                peer=ec2.Peer.any_ipv4(),
-                connection=ec2.Port.tcp(443),
-                description="Allow HTTPS from anywhere",
-            )
-
+        if https_enabled:
             # Import the hosted zone
             hosted_zone = route53.HostedZone.from_hosted_zone_attributes(
                 self, "HostedZone",
@@ -438,19 +430,32 @@ class EcsClusterStack(Stack):
                     validation=acm.CertificateValidation.from_dns(hosted_zone),
                 )
 
-            # HTTPS Listener with default 404 action
-            self.https_listener = self.shared_alb.add_listener(
-                "HttpsListener",
-                port=443,
-                protocol=elbv2.ApplicationProtocol.HTTPS,
-                certificates=[self.wildcard_certificate],
-                ssl_policy=elbv2.SslPolicy.TLS13_RES,
-                default_action=elbv2.ListenerAction.fixed_response(
-                    status_code=404,
-                    content_type="text/plain",
-                    message_body="No app configured for this host",
-                ),
-            )
+            if existing_network:
+                # The adopted listener already serves its owner's certificate; SNI picks ours for agent hosts
+                elbv2.ApplicationListenerCertificate(
+                    self, "WildcardListenerCertificate",
+                    listener=self.https_listener,
+                    certificates=[elbv2.ListenerCertificate.from_arn(self.wildcard_certificate.certificate_arn)],
+                )
+            else:
+                self.alb_security_group.add_ingress_rule(
+                    peer=ec2.Peer.any_ipv4(),
+                    connection=ec2.Port.tcp(443),
+                    description="Allow HTTPS from anywhere",
+                )
+                # HTTPS Listener with default 404 action
+                self.https_listener = self.shared_alb.add_listener(
+                    "HttpsListener",
+                    port=443,
+                    protocol=elbv2.ApplicationProtocol.HTTPS,
+                    certificates=[self.wildcard_certificate],
+                    ssl_policy=elbv2.SslPolicy.TLS13_RES,
+                    default_action=elbv2.ListenerAction.fixed_response(
+                        status_code=404,
+                        content_type="text/plain",
+                        message_body="No app configured for this host",
+                    ),
+                )
 
             # The environment owns its hosted zone. This record sends every
             # agent root and webapp host in the zone to the shared ALB, whose
@@ -481,6 +486,74 @@ class EcsClusterStack(Stack):
         CfnOutput(self, "SharedAlbCanonicalHostedZoneId", value=self.shared_alb.load_balancer_canonical_hosted_zone_id, export_name=f"{prefix}-shared-alb-canonical-hz-id")
         CfnOutput(self, "Ec2CapacityProviderName", value=self.ec2_capacity_provider.capacity_provider_name, export_name=f"{prefix}-ec2-capacity-provider-name")
 
+    def _create_shared_alb(self, env_slug: str, https_enabled: bool) -> None:
+        """Create the environment's own internet-facing ALB with its HTTP listener (HTTPS is added by the caller)."""
+        self.alb_security_group = ec2.SecurityGroup(
+            self, "SharedAlbSecurityGroup",
+            vpc=self.cluster.vpc,
+            security_group_name=f"humr-{env_slug}-shared-alb-sg",
+            description="Security group for shared ALB - allows HTTP (and HTTPS if hosted zone configured)",
+            allow_all_outbound=True,
+        )
+        self.alb_security_group.add_ingress_rule(
+            peer=ec2.Peer.any_ipv4(),
+            connection=ec2.Port.tcp(80),
+            description="Allow HTTP from anywhere",
+        )
+
+        self.shared_alb = elbv2.ApplicationLoadBalancer(
+            self, "SharedAlb",
+            load_balancer_name=f"humr-{env_slug}-shared"[:32],
+            vpc=self.cluster.vpc,
+            internet_facing=True,
+            security_group=self.alb_security_group,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
+        )
+
+        # When HTTPS is configured, :80 carries no per-host rules. Its default
+        # redirects every host to HTTPS, so each agent needs only one HTTPS
+        # rule instead of a matched :80/:443 pair (halving ALB rule usage).
+        # HTTP-only mode keeps the 404 default and routes per host on :80.
+        if https_enabled:
+            http_default_action = elbv2.ListenerAction.redirect(
+                protocol="HTTPS",
+                port="443",
+                permanent=True,
+            )
+        else:
+            http_default_action = elbv2.ListenerAction.fixed_response(
+                status_code=404,
+                content_type="text/plain",
+                message_body="No app configured for this host",
+            )
+
+        self.http_listener = self.shared_alb.add_listener(
+            "HttpListener",
+            port=80,
+            protocol=elbv2.ApplicationProtocol.HTTP,
+            default_action=http_default_action,
+        )
+        self.https_listener = None
+
+    def _adopt_shared_alb(self, existing_network: ExistingNetwork) -> None:
+        """Import an ALB someone else owns. Its owner keeps its listeners, :80 redirect and ingress rules."""
+        self.alb_security_group = ec2.SecurityGroup.from_security_group_id(
+            self, "SharedAlbSecurityGroup", security_group_id=existing_network.alb_security_group_id, mutable=False,
+        )
+        self.shared_alb = elbv2.ApplicationLoadBalancer.from_application_load_balancer_attributes(
+            self, "SharedAlb",
+            load_balancer_arn=existing_network.alb_arn,
+            security_group_id=existing_network.alb_security_group_id,
+            load_balancer_dns_name=existing_network.alb_dns_name,
+            load_balancer_canonical_hosted_zone_id=existing_network.alb_canonical_hosted_zone_id,
+        )
+        self.http_listener = elbv2.ApplicationListener.from_application_listener_attributes(
+            self, "HttpListener", listener_arn=existing_network.alb_http_listener_arn, security_group=self.alb_security_group,
+        )
+        self.https_listener = elbv2.ApplicationListener.from_application_listener_attributes(
+            self, "HttpsListener", listener_arn=existing_network.alb_https_listener_arn, security_group=self.alb_security_group,
+        )
+
 
 class BuilderStack(Stack):
     """
@@ -488,7 +561,7 @@ class BuilderStack(Stack):
 
     The instance is placed in a private subnet (uses NAT for outbound) with no inbound rules.
     SSM is used for remote access (no SSH keys needed). Docker cache persists on the root EBS
-    volume when the instance is stopped. A watchdog service auto-stops the instance after
+    volume while the instance is stopped; the volume dies with the instance. A watchdog service auto-stops the instance after
     15 minutes of inactivity.
     """
 
@@ -613,7 +686,7 @@ touch /tmp/builder_ready
                     volume=ec2.BlockDeviceVolume.ebs(
                         volume_size=50,
                         volume_type=ec2.EbsDeviceVolumeType.GP3,
-                        delete_on_termination=False,  # Preserve Docker cache
+                        delete_on_termination=True,
                     ),
                 ),
             ],
@@ -716,6 +789,7 @@ def deploy(
     synth_only: bool,
     shared_alb_hosted_zone: str | None,
     eni_trunking_enabled: bool,
+    existing_network: ExistingNetwork | None,
 ) -> bool:
     """
     Deploy shared infrastructure: VPC, ECS cluster, and shared ALB.
@@ -726,6 +800,7 @@ def deploy(
         synth_only: If True, only synthesize templates, don't deploy.
         shared_alb_hosted_zone: Hosted zone for wildcard cert (e.g., "dev.example.com"). None = HTTP only.
         eni_trunking_enabled: Environment.eni_trunking_enabled; picks the container instance type via node_packing.
+        existing_network: VPC + ALB to adopt instead of creating them (the shared sandbox); None = create both.
     Returns:
         True on success, False on failure.
     """
@@ -739,7 +814,10 @@ def deploy(
 
     cloudformation_utils.cleanup_rollback_complete_stacks(cf_client, [vpc_stack_name, cluster_stack_name, builder_stack_name, efs_stack_name])
 
-    vpc_cidr = get_or_create_vpc_cidr(session=session, env_slug=env_slug)
+    if existing_network:
+        vpc_cidr = existing_network.vpc_cidr
+    else:
+        vpc_cidr = get_or_create_vpc_cidr(session=session, env_slug=env_slug)
 
     # Look up hosted zone ID if hosted zone name is provided
     shared_hosted_zone_id = None
@@ -762,7 +840,7 @@ def deploy(
     with cdk_utils.jsii_synth_lock:
         cdk_app = App(outdir=str(cdk_utils.create_synth_dir(name=f"humr-{env_slug}-base")))
 
-        vpc_stack = VpcStack(cdk_app, vpc_stack_name, env_slug=env_slug, vpc_cidr=vpc_cidr)
+        vpc_stack = VpcStack(cdk_app, vpc_stack_name, env_slug=env_slug, vpc_cidr=vpc_cidr, existing_network=existing_network)
 
         builder_stack = BuilderStack(cdk_app, builder_stack_name, env_slug=env_slug, vpc=vpc_stack.vpc)
         builder_stack.add_dependency(vpc_stack)
@@ -777,6 +855,7 @@ def deploy(
             shared_hosted_zone_name=shared_alb_hosted_zone,
             shared_hosted_zone_id=shared_hosted_zone_id,
             existing_certificate_arn=existing_certificate_arn,
+            existing_network=existing_network,
         )
         ecs_cluster_stack.add_dependency(vpc_stack)
 

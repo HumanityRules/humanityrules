@@ -90,6 +90,7 @@ class ClusterStackWildcardDnsTests(SimpleTestCase):
             construct_id="TestVpcStack",
             env_slug="staging",
             vpc_cidr="10.90.0.0/16",
+            existing_network=None,
         )
         cluster_stack = deploy_base.EcsClusterStack(
             scope=cdk_app,
@@ -100,6 +101,7 @@ class ClusterStackWildcardDnsTests(SimpleTestCase):
             shared_hosted_zone_name=HOSTED_ZONE,
             shared_hosted_zone_id="Z1234567890",
             existing_certificate_arn="arn:aws:acm:us-east-1:123456789012:certificate/test",
+            existing_network=None,
         )
         resources = Template.from_stack(cluster_stack).to_json()["Resources"]
         alb_logical_id = next(
@@ -126,6 +128,7 @@ class ClusterStackWildcardDnsTests(SimpleTestCase):
             construct_id="TestVpcStack",
             env_slug="staging",
             vpc_cidr="10.90.0.0/16",
+            existing_network=None,
         )
         cluster_stack = deploy_base.EcsClusterStack(
             scope=cdk_app,
@@ -136,6 +139,7 @@ class ClusterStackWildcardDnsTests(SimpleTestCase):
             shared_hosted_zone_name=HOSTED_ZONE,
             shared_hosted_zone_id="Z1234567890",
             existing_certificate_arn="arn:aws:acm:us-east-1:123456789012:certificate/test",
+            existing_network=None,
         )
         template = Template.from_stack(cluster_stack)
 
@@ -151,3 +155,82 @@ class ClusterStackWildcardDnsTests(SimpleTestCase):
                 ],
             },
         )
+
+
+EXISTING_NETWORK = deploy_base.ExistingNetwork(
+    vpc_id="vpc-0123",
+    vpc_cidr="10.0.0.0/16",
+    availability_zones=["us-east-1a", "us-east-1b"],
+    public_subnet_ids=["subnet-pub1", "subnet-pub2"],
+    public_route_table_ids=["rtb-pub1", "rtb-pub2"],
+    private_subnet_ids=["subnet-priv1", "subnet-priv2"],
+    private_route_table_ids=["rtb-priv1", "rtb-priv2"],
+    alb_arn="arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/humr-prod-alb/abc",
+    alb_dns_name="humr-prod-alb-123.us-east-1.elb.amazonaws.com",
+    alb_canonical_hosted_zone_id="Z35SXDOTRQ7X7K",
+    alb_security_group_id="sg-alb",
+    alb_http_listener_arn="arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/humr-prod-alb/abc/http",
+    alb_https_listener_arn="arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/humr-prod-alb/abc/https",
+)
+
+
+class AdoptedNetworkTests(SimpleTestCase):
+
+    def _render(self) -> tuple[Template, Template]:
+        cdk_app = App()
+        vpc_stack = deploy_base.VpcStack(
+            scope=cdk_app,
+            construct_id="TestVpcStack",
+            env_slug="sandbox",
+            vpc_cidr=EXISTING_NETWORK.vpc_cidr,
+            existing_network=EXISTING_NETWORK,
+        )
+        cluster_stack = deploy_base.EcsClusterStack(
+            scope=cdk_app,
+            construct_id="TestClusterStack",
+            env_slug="sandbox",
+            vpc=vpc_stack.vpc,
+            container_instance_type=ec2.InstanceType("r8g.medium"),
+            shared_hosted_zone_name=HOSTED_ZONE,
+            shared_hosted_zone_id="Z1234567890",
+            existing_certificate_arn="arn:aws:acm:us-east-1:123456789012:certificate/test",
+            existing_network=EXISTING_NETWORK,
+        )
+        return Template.from_stack(vpc_stack), Template.from_stack(cluster_stack)
+
+    def test_vpc_stack_creates_no_network_and_exports_the_adopted_ids(self) -> None:
+        vpc_template, _ = self._render()
+
+        vpc_template.resource_count_is("AWS::EC2::VPC", 0)
+        vpc_template.resource_count_is("AWS::EC2::NatGateway", 0)
+        outputs = vpc_template.to_json()["Outputs"]
+        self.assertEqual(outputs["VpcId"]["Value"], "vpc-0123")
+        self.assertEqual(outputs["VpcCidr"]["Value"], "10.0.0.0/16")
+        self.assertEqual(outputs["PrivateSubnet2Id"]["Value"], "subnet-priv2")
+        self.assertEqual(outputs["PrivateRouteTableId"]["Value"], "rtb-priv1")
+        self.assertEqual(outputs["AvailabilityZone2"]["Value"], "us-east-1b")
+
+    def test_cluster_stack_attaches_its_cert_to_the_adopted_listener_and_creates_no_alb(self) -> None:
+        _, cluster_template = self._render()
+
+        cluster_template.resource_count_is("AWS::ElasticLoadBalancingV2::LoadBalancer", 0)
+        cluster_template.resource_count_is("AWS::ElasticLoadBalancingV2::Listener", 0)
+        cluster_template.has_resource_properties(
+            "AWS::ElasticLoadBalancingV2::ListenerCertificate",
+            {
+                "ListenerArn": EXISTING_NETWORK.alb_https_listener_arn,
+                "Certificates": [{"CertificateArn": "arn:aws:acm:us-east-1:123456789012:certificate/test"}],
+            },
+        )
+        cluster_template.has_resource_properties(
+            "AWS::Route53::RecordSet",
+            {
+                "Name": f"*.{HOSTED_ZONE}.",
+                "AliasTarget": {"DNSName": f"dualstack.{EXISTING_NETWORK.alb_dns_name}", "HostedZoneId": "Z35SXDOTRQ7X7K"},
+            },
+        )
+        outputs = cluster_template.to_json()["Outputs"]
+        self.assertEqual(outputs["SharedAlbHttpsListenerArn"]["Value"], EXISTING_NETWORK.alb_https_listener_arn)
+        self.assertEqual(outputs["SharedAlbHttpListenerArn"]["Value"], EXISTING_NETWORK.alb_http_listener_arn)
+        self.assertEqual(outputs["SharedAlbSecurityGroupId"]["Value"], "sg-alb")
+        self.assertEqual(outputs["SharedAlbCanonicalHostedZoneId"]["Value"], "Z35SXDOTRQ7X7K")

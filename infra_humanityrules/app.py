@@ -83,10 +83,10 @@ cluster_stack.add_dependency(cert_stack)
 cluster_stack.add_dependency(vpc_stack)
 cluster_stack.add_dependency(storage_stack)
 
-# 6. Database Stack (Aurora Serverless v2)
+# 6. Database Stack (RDS PostgreSQL)
 database_stack = DatabaseStack(
     app,
-    f"{prefix}-database",
+    f"{prefix}-postgres",
     vpc=vpc_stack.vpc,
     env=env_us_east_1,
 )
@@ -105,6 +105,7 @@ app_stack = AppStack(
     log_group=cluster_stack.log_group,
     ecr_repository=storage_stack.ecr_repository,
     database_secret=database_stack.database_secret,
+    database_security_group=database_stack.security_group,
     sandbox_cfg=SANDBOX_CFG,
     env=env_us_east_1,
 )

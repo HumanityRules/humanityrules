@@ -29,6 +29,7 @@ class AppStack(Stack):
         log_group: logs.ILogGroup,
         ecr_repository: ecr.IRepository,
         database_secret: secretsmanager.ISecret,
+        database_security_group: ec2.ISecurityGroup,
         sandbox_cfg: SandboxAwsAccountCfg,
         **kwargs: object,
     ) -> None:
@@ -57,8 +58,9 @@ class AppStack(Stack):
             self,
             "TaskDefinition",
             family="humr-prod-app",
-            cpu=2048,
-            memory_limit_mib=4096,
+            # Idles at ~1.3 GB; CDK synths during agent deploys peaked at 2.5 GB / 0.8 vCPU
+            cpu=1024,
+            memory_limit_mib=3072,
             execution_role=task_execution_role,
             task_role=task_role,
             runtime_platform=ecs.RuntimePlatform(
@@ -80,7 +82,7 @@ class AppStack(Stack):
 
         # All secrets needed by the app (shared between migration and app containers)
         app_secrets = {
-            # Database credentials from Aurora-generated secret
+            # Database credentials from the RDS-generated secret
             "DATABASE_HOST": ecs.Secret.from_secrets_manager(database_secret, field="host"),
             "DATABASE_PORT": ecs.Secret.from_secrets_manager(database_secret, field="port"),
             "DATABASE_NAME": ecs.Secret.from_secrets_manager(database_secret, field="dbname"),
@@ -152,7 +154,7 @@ class AppStack(Stack):
             environment={
                 "DJANGO_DEBUG": "0",
                 "HUMR_RUN_JOB_WORKER": "1",
-                "HUMR_MAX_CONCURRENT_CDK_JOBS": "4",
+                "HUMR_MAX_CONCURRENT_CDK_JOBS": "2",
                 "HUMR_STALE_JOB_TIMEOUT_MINUTES": "30",
                 "HUMR_DEAD_WORKER_TIMEOUT_MINUTES": "2",
                 "HUMR_USE_REMOTE_BUILDER": "1",
@@ -191,6 +193,17 @@ class AppStack(Stack):
             connection=ec2.Port.tcp(8000),
             description="Allow traffic from ALB",
         )
+        # Lives here, not in DatabaseStack, because this stack already depends on that one
+        ec2.CfnSecurityGroupIngress(
+            self,
+            "PostgresIngressFromApp",
+            group_id=database_security_group.security_group_id,
+            source_security_group_id=ecs_security_group.security_group_id,
+            ip_protocol="tcp",
+            from_port=5432,
+            to_port=5432,
+            description="PostgreSQL from the control plane tasks",
+        )
 
         # Target Group
         target_group = elbv2.ApplicationTargetGroup(
@@ -214,12 +227,13 @@ class AppStack(Stack):
             ),
         )
 
-        # Add listener rule to route traffic to target group
+        # Catch-all at the lowest precedence: the shared sandbox's agents add host-header rules
+        # (priorities 1000-41000) to this same listener, and those must win for their hosts
         elbv2.ApplicationListenerRule(
             self,
             "ListenerRule",
             listener=https_listener,
-            priority=100,
+            priority=50000,
             conditions=[elbv2.ListenerCondition.path_patterns(["/*"])],
             target_groups=[target_group],
         )

@@ -9,15 +9,20 @@ The base infra is heavy and slow to deploy, so the default run only VERIFIES it 
 if missing) — never blocks a deploy. Pass --provision-base to create or update it; run that
 manually whenever the base stacks change (e.g. prod_manage.sh humr_bootstrap_sandbox --provision-base).
 
+The sandbox lives in the control plane's own AWS account and owns no VPC or ALB: its base
+stacks adopt the control plane's (humr-prod-vpc / humr-prod-cluster), whose stack outputs
+carry every ID the adoption needs.
+
 The assume-role the CP uses (humr-{external_id}) is created by the CDK SandboxStack, not here.
 """
 
+import boto3
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandParser
 
 from humanityrules_app.models import Organization
 from humanityrules_app.services import infra_customer, sandbox_service
-from humanityrules_app.services.infra_customer import cloudformation_utils
+from humanityrules_app.services.infra_customer import cloudformation_utils, deploy_base
 from humanityrules_app.services.sandbox_service import HUMR_SANDBOX_ENV_SLUG
 
 
@@ -86,6 +91,7 @@ class Command(BaseCommand):
                 synth_only=False,
                 shared_alb_hosted_zone=settings.HUMR_SANDBOX_HOSTED_ZONE or None,
                 eni_trunking_enabled=sandbox_service.SANDBOX_ENI_TRUNKING_ENABLED,
+                existing_network=_control_plane_network(session=session),
             )
             if success:
                 self.stdout.write(self.style.SUCCESS("Shared sandbox base infra applied."))
@@ -94,3 +100,31 @@ class Command(BaseCommand):
         except Exception as e:
             # Never let sandbox bootstrap break the deploy that runs this command.
             self.stderr.write(f"Sandbox base infra step errored (continuing): {e}")
+
+
+def _control_plane_network(session: boto3.Session) -> deploy_base.ExistingNetwork:
+    """Read the control plane's VPC and ALB IDs from its stack outputs."""
+    cf_client = session.client("cloudformation")
+    vpc = _stack_outputs(cf_client=cf_client, stack_name="humr-prod-vpc")
+    cluster = _stack_outputs(cf_client=cf_client, stack_name="humr-prod-cluster")
+    return deploy_base.ExistingNetwork(
+        vpc_id=vpc["VpcId"],
+        vpc_cidr=vpc["VpcCidr"],
+        availability_zones=[vpc["AvailabilityZone1"], vpc["AvailabilityZone2"]],
+        public_subnet_ids=[vpc["PublicSubnet1Id"], vpc["PublicSubnet2Id"]],
+        public_route_table_ids=[vpc["PublicSubnet1RouteTableId"], vpc["PublicSubnet2RouteTableId"]],
+        private_subnet_ids=[vpc["PrivateSubnet1Id"], vpc["PrivateSubnet2Id"]],
+        private_route_table_ids=[vpc["PrivateSubnet1RouteTableId"], vpc["PrivateSubnet2RouteTableId"]],
+        alb_arn=cluster["AlbArn"],
+        alb_dns_name=cluster["AlbDns"],
+        alb_canonical_hosted_zone_id=cluster["AlbCanonicalHostedZoneId"],
+        alb_security_group_id=cluster["AlbSecurityGroupId"],
+        alb_http_listener_arn=cluster["HttpListenerArn"],
+        alb_https_listener_arn=cluster["HttpsListenerArn"],
+    )
+
+
+def _stack_outputs(cf_client: object, stack_name: str) -> dict[str, str]:
+    """All outputs of a stack, keyed by output key."""
+    stack = cf_client.describe_stacks(StackName=stack_name)["Stacks"][0]
+    return {output["OutputKey"]: output["OutputValue"] for output in stack.get("Outputs", [])}
