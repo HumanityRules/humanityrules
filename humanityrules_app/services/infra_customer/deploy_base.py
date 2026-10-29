@@ -346,8 +346,9 @@ class EcsClusterStack(Stack):
                 ec2.BlockDevice(
                     device_name="/dev/xvda",
                     volume=ec2.BlockDeviceVolume.ebs(
-                        # Holds images plus every HA's live persistent root (one has reached 17 GiB)
-                        volume_size=100,
+                        # Holds images plus every HA's live persistent root (one has reached 17 GiB;
+                        # demo + wolfie together use ~25 GiB)
+                        volume_size=50,
                         volume_type=ec2.EbsDeviceVolumeType.GP3,
                         delete_on_termination=True,
                     ),

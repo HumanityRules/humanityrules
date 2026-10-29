@@ -4,10 +4,10 @@ _Last verified: October 28, 2026 · AWS `us-east-1`_
 
 ## Estimate
 
-**$13.75 per HA per month** — gross AWS cost; excludes shared environment infrastructure, credits, tax, AWS Support, and model/API usage.
+**$12.75 per HA per month** — gross AWS cost; excludes shared environment infrastructure, credits, tax, AWS Support, and model/API usage.
 
 1. **Compute: $10.75** — one On-Demand `r8g.medium` at $0.05891/hour for 730 hours, divided across four configured 256 CPU / 1,792 MiB HA task slots.
-2. **Block storage: $2.00** — one 100 GB runtime `gp3` volume per four-HA host.
+2. **Block storage: $1.00** — one 50 GB runtime `gp3` volume per four-HA host.
 3. **Secrets: $0.40** — one Secrets Manager secret per HA.
 4. **Light usage: $0.60** — 1 GB of EFS storage, about 5.5 GB of NAT-processed traffic, and 0.1 GB of application logs per HA.
 
